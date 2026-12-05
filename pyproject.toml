@@ -1,10 +1,44 @@
 [build-system]
-requires = ["setuptools", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
-[tool.black]
-line-length = 120
+[tool.hatch.build.targets.wheel]
+packages = ["graphseg"]
 
-[tool.isort]
-profile = "black"
-line_length = 120
+[project]
+name = "graphseg-fast"
+version = "0.1.0"
+description = "Optimized unsupervised text segmentation using semantic relatedness graphs"
+readme = "README.md"
+requires-python = ">=3.14"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Linguistic",
+]
+
+dependencies = [
+    "numpy>=2.3.0",
+    "scipy>=1.16.0",
+    "spacy>=3.8.9",
+    "genutility>=0.0.124",
+    "gensim>=4.3.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "mypy>=1.13.0",
+    "ruff>=0.8.0",
+]
+
+[tool.mypy]
+python_version = "3.14"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100

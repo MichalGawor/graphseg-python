@@ -1,70 +1,60 @@
+from functools import lru_cache
 from math import log
-from typing import TYPE_CHECKING, Iterable, Iterator, List, Sequence, Set, TextIO, TypeVar
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Sequence, Set, TextIO, Tuple, TypeVar
 
+import networkx as nx
 import numpy as np
 from genutility.file import copen
 from genutility.gensim import KeyedVectors
 from genutility.nlp import load_freqs
-from genutility.scipy import linear_sum_assignment_cost
-from networkx import from_scipy_sparse_matrix
 from networkx.algorithms.clique import find_cliques
-from scipy.sparse import dok_matrix
+from scipy.optimize import linear_sum_assignment
+from scipy.sparse import csr_matrix
 
 from .clustering import get_sequential_clusters
 
 if TYPE_CHECKING:
-
     from spacy.tokens import Doc, Span, Token
 
 T = TypeVar("T")
 
-
-def avg_norm(x: float, a: float, b: float) -> float:
-
-    return ((x / a) + (x / b)) / 2.0
+CONTENT_POS = frozenset({"NOUN", "VERB", "ADJ", "ADV", "NUM", "X", "SYM", "INTJ"})
 
 
-def isContent(tok: "Token"):
-    return tok.pos_ in {"NOUN", "VERB", "ADJ", "ADV", "NUM", "X", "SYM", "INTJ"}
+def isContent(tok: "Token") -> bool:
+    return tok.pos_ in CONTENT_POS
 
 
 def load_lines(stream: TextIO) -> Iterator[str]:
-
     for line in stream:
         yield line.rstrip("\n")
 
 
 class InformationContent:
     def __init__(self, path: str, norm: float = 1.0) -> None:
-
         self.norm = norm
-
         self.frequencies = load_freqs(path, normalize=False)
 
         self.sum_freq = sum(x / norm for x in self.frequencies.values())
         self.min_freq = min(x / norm for x in self.frequencies.values())
-
         if self.min_freq == 0:
             self.min_freq = 1
 
+        self.denom = self.norm * self.sum_freq
+        self.max_inf_cont = -log(self.min_freq / self.denom)
+
+    @lru_cache(maxsize=65536)
     def getInformationContent(self, word: str) -> float:
-
         num = self.frequencies.get(word, 0) + self.min_freq
-        denom = self.norm * self.sum_freq
+        return -log(num / self.denom)
 
-        return -log(num / denom)
-
+    @lru_cache(maxsize=65536)
     def getRelativeInformationContent(self, word: str) -> float:
-
-        try:
-            num = self.frequencies[word] + self.min_freq
-            denom = self.norm * self.sum_freq
-            infCont = -log(num / denom)
-
-            maxInfCont = -log(self.min_freq / denom)
-            return infCont / maxInfCont
-        except KeyError:
+        freq = self.frequencies.get(word)
+        if freq is None:
             return 1.0
+        inf_cont = -log((freq + self.min_freq) / self.denom)
+        return inf_cont / self.max_inf_cont
 
 
 class WordVectorSpace:
@@ -75,79 +65,128 @@ class WordVectorSpace:
         limit: int = 400000,
         vector_size: int = 200,
     ) -> None:
-
         with copen(path, "rt", encoding="utf-8", archive_file=archive_file) as fr:
             self.embeddings = KeyedVectors.load_glove_format(fr, limit, vector_size)
 
-    def similarity(self, word1: str, word2: str) -> float:
+        # Pre-normalize all vectors once so cosine similarity becomes a pure dot product
+        self.embeddings.fill_norms()
+        self.normed_vectors: np.ndarray = self.embeddings.get_normed_vectors()
+        self.key_to_index: Dict[str, int] = self.embeddings.key_to_index
 
+    def similarity(self, word1: str, word2: str) -> float:
         if word1 == word2:
             return 1.0
-
-        return self.embeddings.similarity(word1, word2)
-
-
-def word_dissimilarity_matrix(
-    tokens_a: "Span", tokens_b: "Span", ic: InformationContent, wvs: WordVectorSpace
-) -> np.ndarray:
-
-    maxlen = max(len(tokens_a), len(tokens_b))
-    dissimilarities = np.ones((maxlen, maxlen), dtype=np.float)
-
-    for k, token_a in enumerate(tokens_a):
-        for l, token_b in enumerate(tokens_b):
-            # for all combinations of tokens k, l
-
-            try:
-                simTokens = wvs.similarity(token_a.lemma_, token_b.lemma_)
-                ic_a = ic.getRelativeInformationContent(token_a.lemma_)
-                ic_b = ic.getRelativeInformationContent(token_b.lemma_)
-
-                dissimilarities[k, l] = 1.0 - max(ic_a, ic_b) * simTokens
-
-            except KeyError:
-                pass  # matrix is pre-assigned ones
-
-    return dissimilarities
-
-
-def sentence_similarity(tokens_a: "Span", tokens_b: "Span", ic: InformationContent, wvs: WordVectorSpace) -> np.ndarray:
-
-    dissimilarities = word_dissimilarity_matrix(tokens_a, tokens_b, ic, wvs)
-    matching_cost = linear_sum_assignment_cost(dissimilarities)  # Hungarian/Kuhn-Munkres algorithm
-    maxlen = max(len(tokens_a), len(tokens_b))
-    return avg_norm(maxlen - matching_cost, len(tokens_a), len(tokens_b))
+        return float(self.embeddings.similarity(word1, word2))
 
 
 class GraphBuilder:
-    def __init__(self, stopwords: Set[str]) -> None:
-
+    def __init__(self, stopwords: Set[str], localization_size: int = 100) -> None:
         self.stopwords = stopwords
-        self.localizationSize = 100
+        self.localizationSize = localization_size
 
     def filter_tokens(self, tokens: Iterable["Token"]) -> Iterator["Token"]:
-
         for tok in tokens:
-            if isContent(tok) and tok.lemma_ not in self.stopwords:
+            if tok.pos_ in CONTENT_POS and tok.lemma_ not in self.stopwords:
                 yield tok
+
+    def _prepare_sentences(
+        self, snippets: List["Span"], ic: InformationContent, wvs: WordVectorSpace
+    ) -> List[Optional[Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]]]:
+        """Pre-extracts lemmas, L2-normalized vectors, OOV masks, and IC values once per sentence."""
+        key_to_index = wvs.key_to_index
+        normed_vectors = wvs.normed_vectors
+        dim = normed_vectors.shape[1]
+        zero_vec = np.zeros(dim, dtype=np.float32)
+
+        prepared: List[Optional[Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]]] = []
+
+        for sent in snippets:
+            lemmas: List[str] = []
+            vecs: List[np.ndarray] = []
+            ics: List[float] = []
+            oov_mask: List[bool] = []
+
+            for tok in sent:
+                if tok.pos_ in CONTENT_POS and tok.lemma_ not in self.stopwords:
+                    lemma = tok.lemma_
+                    lemmas.append(lemma)
+                    ics.append(ic.getRelativeInformationContent(lemma))
+
+                    idx = key_to_index.get(lemma)
+                    if idx is not None:
+                        vecs.append(normed_vectors[idx])
+                        oov_mask.append(False)
+                    else:
+                        vecs.append(zero_vec)
+                        oov_mask.append(True)
+
+            if lemmas:
+                prepared.append((
+                    lemmas,
+                    np.asarray(vecs, dtype=np.float32),
+                    np.asarray(ics, dtype=np.float32),
+                    np.asarray(oov_mask, dtype=bool),
+                ))
+            else:
+                prepared.append(None)
+
+        return prepared
 
     def sentence_similarity_matrix(
         self, snippets: List["Span"], ic: InformationContent, wvs: WordVectorSpace
-    ) -> dok_matrix:
+    ) -> csr_matrix:
+        n = len(snippets)
+        prepared = self._prepare_sentences(snippets, ic, wvs)
 
-        similarity_matrix = dok_matrix((len(snippets), len(snippets)), dtype=np.float)
+        rows: List[int] = []
+        cols: List[int] = []
+        data: List[float] = []
 
-        for i in range(0, len(snippets) - 1):
-            for j in range(i + 1, min(len(snippets), i + self.localizationSize)):
-                # for all combinations of snippets i, j
+        for i in range(n - 1):
+            item_a = prepared[i]
+            if item_a is None:
+                continue
+            lemmas_a, vecs_a, ic_a, oov_a = item_a
+            len_a = len(lemmas_a)
+            has_oov_a = bool(oov_a.any())
 
-                tokens_a = list(self.filter_tokens(snippets[i]))
-                tokens_b = list(self.filter_tokens(snippets[j]))
+            upper = min(n, i + self.localizationSize)
+            for j in range(i + 1, upper):
+                item_b = prepared[j]
+                if item_b is None:
+                    continue
+                lemmas_b, vecs_b, ic_b, oov_b = item_b
+                len_b = len(lemmas_b)
 
-                if tokens_a and tokens_b:
-                    similarity_matrix[i, j] = sentence_similarity(tokens_a, tokens_b, ic, wvs)
+                # Vectorized cosine similarity (dot product of normalized vectors)
+                sim_tokens = vecs_a @ vecs_b.T
+                max_ic = np.maximum(ic_a[:, None], ic_b[None, :])
+                dissim = 1.0 - (max_ic * sim_tokens)
 
-        return similarity_matrix
+                # Preserve exact original behavior for OOV words:
+                # 1. Any OOV pair defaults to dissimilarity = 1.0 (since zero_vec gave sim=0 -> dissim=1.0)
+                # 2. If two OOV tokens share the exact same lemma, original code returned similarity = 1.0
+                if has_oov_a and oov_b.any():
+                    for k in np.where(oov_a)[0]:
+                        la = lemmas_a[k]
+                        for l in np.where(oov_b)[0]:
+                            if la == lemmas_b[l]:
+                                dissim[k, l] = 1.0 - max_ic[k, l]
+
+                # Rectangular Hungarian algorithm + exact padding cost for unmatched tokens
+                row_ind, col_ind = linear_sum_assignment(dissim)
+                matching_cost = float(dissim[row_ind, col_ind].sum()) + abs(len_a - len_b)
+
+                maxlen = max(len_a, len_b)
+                diff = maxlen - matching_cost
+                sent_sim = ((diff / len_a) + (diff / len_b)) * 0.5
+
+                if sent_sim > 0.0:
+                    rows.append(i)
+                    cols.append(j)
+                    data.append(sent_sim)
+
+        return csr_matrix((data, (rows, cols)), shape=(n, n), dtype=np.float32)
 
 
 class GraphSeg:
@@ -159,12 +198,10 @@ class GraphSeg:
         treshold: float = 0.25,
         minseg: int = 1,
     ) -> None:
-
-        if treshold < 0 or treshold > 1:
-            raise ValueError()
-
+        if not (0.0 <= treshold <= 1.0):
+            raise ValueError("treshold must be between 0 and 1")
         if minseg < 1:
-            raise ValueError()
+            raise ValueError("minseg must be >= 1")
 
         self.treshold = treshold
         self.minseg = minseg
@@ -179,36 +216,20 @@ class GraphSeg:
 
     @staticmethod
     def concat(snippets: Sequence[T], segmentation: Sequence[Sequence[int]]) -> Iterable[List[T]]:
-
         for seg in segmentation:
             yield [snippets[ind] for ind in seg]
 
     def segment(self, doc: "Doc") -> Iterable[List["Span"]]:
-
         snippets = list(doc.sents)
+        if not snippets:
+            return []
 
         similarity_matrix = self.graphbuilder.sentence_similarity_matrix(snippets, self.ic, self.wvs)
-        graph = from_scipy_sparse_matrix(similarity_matrix > self.treshold)
-        cliques = list(find_cliques(graph))  # Bron-Kerbosch algorithm
 
-        if False:
-            from itertools import combinations
-
-            import matplotlib.pyplot as plt
-            import networkx as nx
-            from genutility.networkx import connected_subgraph
-
-            for clique in cliques:
-                if len(clique) > 1:
-                    for x, y in combinations(clique, 2):
-                        graph.edges[x, y]["color"] = "red"
-
-            graph = connected_subgraph(graph)
-            edge_color = [graph.edges[x, y].get("color", "blue") for x, y in graph.edges]
-
-            nx.draw(graph, with_labels=True, edge_color=edge_color)
-            plt.show()
+        # Filter edges > threshold directly on the sparse matrix before building the graph
+        adj_matrix = similarity_matrix > self.treshold
+        graph = nx.from_scipy_sparse_array(adj_matrix)
+        cliques = list(find_cliques(graph))
 
         sequential_clusters = get_sequential_clusters(cliques, similarity_matrix, self.minseg)
-
         return self.concat(snippets, sequential_clusters)
