@@ -1,14 +1,13 @@
 import gzip
-import io
 import zipfile
+from contextlib import contextmanager
 from functools import lru_cache
+from io import TextIOWrapper
 from math import log
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Sequence, Set, TextIO, Tuple, TypeVar
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Sequence, Set, TextIO, Tuple, TypeVar, Union
 
-import networkx as nx
 import numpy as np
-from networkx.algorithms.clique import find_cliques
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
 
@@ -19,7 +18,9 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 
-CONTENT_POS = frozenset({"NOUN", "VERB", "ADJ", "ADV", "NUM", "X", "SYM", "INTJ"})
+CONTENT_POS = frozenset(
+    {"NOUN", "VERB", "ADJ", "ADV", "NUM", "X", "SYM", "INTJ"}
+)
 
 
 def isContent(tok: "Token") -> bool:
@@ -28,41 +29,50 @@ def isContent(tok: "Token") -> bool:
 
 def load_lines(stream: TextIO) -> Iterator[str]:
     for line in stream:
-        yield line.rstrip("\n")
+        yield line.rstrip("\r\n")
 
 
-def open_text_file(path: str, archive_file: Optional[str] = None, encoding: str = "utf-8"):
-    """Replaces genutility.file.copen for plain text, .gz, or .zip files."""
+@contextmanager
+def _open_text(
+    path: Union[str, Path],
+    archive_file: Optional[str] = None,
+    encoding: str = "utf-8",
+) -> Iterator[TextIO]:
+    """Opens plain text, .gz, or .zip files using only the Python standard library."""
     p = Path(path)
-    if zipfile.is_zipfile(p):
-        zf = zipfile.ZipFile(p, "r")
-        member = archive_file or zf.namelist()[0]
-        return io.TextIOWrapper(zf.open(member, "r"), encoding=encoding)
-    if p.suffix == ".gz":
-        return gzip.open(p, "rt", encoding=encoding)
-    return open(p, "rt", encoding=encoding)
+    suffix = p.suffix.lower()
 
-
-def load_freqs(path: str, normalize: bool = False) -> Dict[str, float]:
-    """Replaces genutility.nlp.load_freqs for tab/whitespace-separated 'token count' files."""
-    freqs: Dict[str, float] = {}
-    with open_text_file(path) as fr:
-        for line in fr:
-            parts = line.rstrip("\r\n").split()
-            if len(parts) >= 2:
-                freqs[parts[0]] = float(parts[1])
-    if normalize and freqs:
-        total = sum(freqs.values())
-        if total > 0:
-            for k in freqs:
-                freqs[k] /= total
-    return freqs
+    if suffix == ".zip":
+        with zipfile.ZipFile(p, "r") as zf:
+            target = archive_file or zf.namelist()[0]
+            with zf.open(target, "r") as raw:
+                yield TextIOWrapper(raw, encoding=encoding)
+    elif suffix == ".gz":
+        with gzip.open(p, "rt", encoding=encoding) as f:
+            yield f
+    else:
+        with open(p, "rt", encoding=encoding) as f:
+            yield f
 
 
 class InformationContent:
-    def __init__(self, path: str, norm: float = 1.0) -> None:
+
+    def __init__(self, path: Union[str, Path], norm: float = 1.0) -> None:
         self.norm = norm
-        self.frequencies = load_freqs(path, normalize=False)
+        self.frequencies: Dict[str, int] = {}
+
+        with _open_text(path) as fr:
+            for line in fr:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.rsplit(maxsplit=1)
+                if len(parts) == 2:
+                    word, count_str = parts
+                    self.frequencies[word] = int(count_str)
+
+        if not self.frequencies:
+            raise ValueError(f"No valid word frequencies found in {path}")
 
         self.sum_freq = sum(x / norm for x in self.frequencies.values())
         self.min_freq = min(x / norm for x in self.frequencies.values())
@@ -87,52 +97,52 @@ class InformationContent:
 
 
 class WordVectorSpace:
+
     def __init__(
         self,
-        path: str,
+        path: Union[str, Path],
         archive_file: str = "glove.6B.200d.txt",
         limit: int = 400000,
         vector_size: int = 200,
     ) -> None:
-        words: List[str] = []
-        vectors: List[np.ndarray] = []
-        key_to_index: Dict[str, int] = {}
+        self.key_to_index: Dict[str, int] = {}
+        vectors = np.empty((limit, vector_size), dtype=np.float32)
 
-        with open_text_file(path, archive_file=archive_file, encoding="utf-8") as fr:
+        count = 0
+        with _open_text(path, archive_file=archive_file) as fr:
             for line in fr:
-                if limit and len(vectors) >= limit:
+                if count >= limit:
                     break
                 parts = line.rstrip("\r\n").split(" ")
-                if len(parts) < vector_size + 1:
+                if len(parts) != vector_size + 1:
                     continue
                 word = parts[0]
-                if word in key_to_index:
+                if word in self.key_to_index:
                     continue
-                vec = np.asarray(parts[1 : vector_size + 1], dtype=np.float32)
-                if vec.shape[0] != vector_size:
-                    continue
-                key_to_index[word] = len(vectors)
-                words.append(word)
-                vectors.append(vec)
+                vectors[count] = np.asarray(parts[1:], dtype=np.float32)
+                self.key_to_index[word] = count
+                count += 1
 
-        raw_matrix = np.vstack(vectors).astype(np.float32) if vectors else np.zeros((0, vector_size), dtype=np.float32)
-        norms = np.linalg.norm(raw_matrix, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        self.normed_vectors: np.ndarray = raw_matrix / norms
-        self.key_to_index: Dict[str, int] = key_to_index
+        vectors = vectors[:count]
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        norms[norms == 0.0] = 1.0
+        self.normed_vectors: np.ndarray = vectors / norms
 
     def similarity(self, word1: str, word2: str) -> float:
         if word1 == word2:
             return 1.0
-        idx1 = self.key_to_index.get(word1)
-        idx2 = self.key_to_index.get(word2)
-        if idx1 is None or idx2 is None:
-            raise KeyError(f"Word not in vocabulary: {word1 if idx1 is None else word2}")
-        return float(np.dot(self.normed_vectors[idx1], self.normed_vectors[idx2]))
+        idx1 = self.key_to_index[word1]
+        idx2 = self.key_to_index[word2]
+        return float(
+            np.dot(self.normed_vectors[idx1], self.normed_vectors[idx2])
+        )
 
 
 class GraphBuilder:
-    def __init__(self, stopwords: Set[str], localization_size: int = 100) -> None:
+
+    def __init__(
+        self, stopwords: Set[str], localization_size: int = 100
+    ) -> None:
         self.stopwords = stopwords
         self.localizationSize = localization_size
 
@@ -150,7 +160,9 @@ class GraphBuilder:
         dim = normed_vectors.shape[1]
         zero_vec = np.zeros(dim, dtype=np.float32)
 
-        prepared: List[Optional[Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]]] = []
+        prepared: List[
+            Optional[Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]]
+        ] = []
 
         for sent in snippets:
             lemmas: List[str] = []
@@ -210,14 +222,10 @@ class GraphBuilder:
                 lemmas_b, vecs_b, ic_b, oov_b = item_b
                 len_b = len(lemmas_b)
 
-                # Vectorized cosine similarity (dot product of normalized vectors)
                 sim_tokens = vecs_a @ vecs_b.T
                 max_ic = np.maximum(ic_a[:, None], ic_b[None, :])
                 dissim = 1.0 - (max_ic * sim_tokens)
 
-                # Preserve exact original behavior for OOV words:
-                # 1. Any OOV pair defaults to dissimilarity = 1.0 (since zero_vec gave sim=0 -> dissim=1.0)
-                # 2. If two OOV tokens share the exact same lemma, original code returned similarity = 1.0
                 if has_oov_a and oov_b.any():
                     for k in np.where(oov_a)[0]:
                         la = lemmas_a[k]
@@ -225,9 +233,10 @@ class GraphBuilder:
                             if la == lemmas_b[l]:
                                 dissim[k, l] = 1.0 - max_ic[k, l]
 
-                # Rectangular Hungarian algorithm + exact padding cost for unmatched tokens
                 row_ind, col_ind = linear_sum_assignment(dissim)
-                matching_cost = float(dissim[row_ind, col_ind].sum()) + abs(len_a - len_b)
+                matching_cost = float(dissim[row_ind, col_ind].sum()) + abs(
+                    len_a - len_b
+                )
 
                 maxlen = max(len_a, len_b)
                 diff = maxlen - matching_cost
@@ -242,11 +251,12 @@ class GraphBuilder:
 
 
 class GraphSeg:
+
     def __init__(
         self,
-        path_freqs: str,
-        path_wordvecs: str,
-        path_stop: str,
+        path_freqs: Union[str, Path],
+        path_wordvecs: Union[str, Path],
+        path_stop: Union[str, Path],
         treshold: float = 0.25,
         minseg: int = 1,
     ) -> None:
@@ -261,13 +271,15 @@ class GraphSeg:
         self.ic = InformationContent(path_freqs, 1)
         self.wvs = WordVectorSpace(path_wordvecs)
 
-        with open_text_file(path_stop, "rt") as fr:
+        with _open_text(path_stop) as fr:
             stopwords = set(load_lines(fr))
 
         self.graphbuilder = GraphBuilder(stopwords)
 
     @staticmethod
-    def concat(snippets: Sequence[T], segmentation: Sequence[Sequence[int]]) -> Iterable[List[T]]:
+    def concat(
+        snippets: Sequence[T], segmentation: Sequence[Sequence[int]]
+    ) -> Iterable[List[T]]:
         for seg in segmentation:
             yield [snippets[ind] for ind in seg]
 
@@ -276,12 +288,14 @@ class GraphSeg:
         if not snippets:
             return []
 
-        similarity_matrix = self.graphbuilder.sentence_similarity_matrix(snippets, self.ic, self.wvs)
+        similarity_matrix = self.graphbuilder.sentence_similarity_matrix(
+            snippets, self.ic, self.wvs
+        )
 
-        # Filter edges > threshold directly on the sparse matrix before building the graph
-        adj_matrix = similarity_matrix > self.treshold
-        graph = nx.from_scipy_sparse_array(adj_matrix)
-        cliques = list(find_cliques(graph))
-
-        sequential_clusters = get_sequential_clusters(cliques, similarity_matrix, self.minseg)
+        sequential_clusters = get_sequential_clusters(
+            cliques_or_active_nodes=set(range(len(snippets))),
+            similarity_matrix=similarity_matrix,
+            minimum_cluster_size=self.minseg,
+            threshold=self.treshold,
+        )
         return self.concat(snippets, sequential_clusters)
