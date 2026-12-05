@@ -22,8 +22,6 @@ dependencies = [
     "numpy>=2.3.0",
     "scipy>=1.16.0",
     "spacy>=3.8.9",
-    "genutility>=0.0.124",
-    "gensim>=4.3.3",
 ]
 
 [project.optional-dependencies]
