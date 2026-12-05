@@ -1,12 +1,13 @@
+import gzip
+import io
+import zipfile
 from functools import lru_cache
 from math import log
+from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Sequence, Set, TextIO, Tuple, TypeVar
 
 import networkx as nx
 import numpy as np
-from genutility.file import copen
-from genutility.gensim import KeyedVectors
-from genutility.nlp import load_freqs
 from networkx.algorithms.clique import find_cliques
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
@@ -28,6 +29,34 @@ def isContent(tok: "Token") -> bool:
 def load_lines(stream: TextIO) -> Iterator[str]:
     for line in stream:
         yield line.rstrip("\n")
+
+
+def open_text_file(path: str, archive_file: Optional[str] = None, encoding: str = "utf-8"):
+    """Replaces genutility.file.copen for plain text, .gz, or .zip files."""
+    p = Path(path)
+    if zipfile.is_zipfile(p):
+        zf = zipfile.ZipFile(p, "r")
+        member = archive_file or zf.namelist()[0]
+        return io.TextIOWrapper(zf.open(member, "r"), encoding=encoding)
+    if p.suffix == ".gz":
+        return gzip.open(p, "rt", encoding=encoding)
+    return open(p, "rt", encoding=encoding)
+
+
+def load_freqs(path: str, normalize: bool = False) -> Dict[str, float]:
+    """Replaces genutility.nlp.load_freqs for tab/whitespace-separated 'token count' files."""
+    freqs: Dict[str, float] = {}
+    with open_text_file(path) as fr:
+        for line in fr:
+            parts = line.rstrip("\r\n").split()
+            if len(parts) >= 2:
+                freqs[parts[0]] = float(parts[1])
+    if normalize and freqs:
+        total = sum(freqs.values())
+        if total > 0:
+            for k in freqs:
+                freqs[k] /= total
+    return freqs
 
 
 class InformationContent:
@@ -65,18 +94,41 @@ class WordVectorSpace:
         limit: int = 400000,
         vector_size: int = 200,
     ) -> None:
-        with copen(path, "rt", encoding="utf-8", archive_file=archive_file) as fr:
-            self.embeddings = KeyedVectors.load_glove_format(fr, limit, vector_size)
+        words: List[str] = []
+        vectors: List[np.ndarray] = []
+        key_to_index: Dict[str, int] = {}
 
-        # Pre-normalize all vectors once so cosine similarity becomes a pure dot product
-        self.embeddings.fill_norms()
-        self.normed_vectors: np.ndarray = self.embeddings.get_normed_vectors()
-        self.key_to_index: Dict[str, int] = self.embeddings.key_to_index
+        with open_text_file(path, archive_file=archive_file, encoding="utf-8") as fr:
+            for line in fr:
+                if limit and len(vectors) >= limit:
+                    break
+                parts = line.rstrip("\r\n").split(" ")
+                if len(parts) < vector_size + 1:
+                    continue
+                word = parts[0]
+                if word in key_to_index:
+                    continue
+                vec = np.asarray(parts[1 : vector_size + 1], dtype=np.float32)
+                if vec.shape[0] != vector_size:
+                    continue
+                key_to_index[word] = len(vectors)
+                words.append(word)
+                vectors.append(vec)
+
+        raw_matrix = np.vstack(vectors).astype(np.float32) if vectors else np.zeros((0, vector_size), dtype=np.float32)
+        norms = np.linalg.norm(raw_matrix, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        self.normed_vectors: np.ndarray = raw_matrix / norms
+        self.key_to_index: Dict[str, int] = key_to_index
 
     def similarity(self, word1: str, word2: str) -> float:
         if word1 == word2:
             return 1.0
-        return float(self.embeddings.similarity(word1, word2))
+        idx1 = self.key_to_index.get(word1)
+        idx2 = self.key_to_index.get(word2)
+        if idx1 is None or idx2 is None:
+            raise KeyError(f"Word not in vocabulary: {word1 if idx1 is None else word2}")
+        return float(np.dot(self.normed_vectors[idx1], self.normed_vectors[idx2]))
 
 
 class GraphBuilder:
@@ -209,7 +261,7 @@ class GraphSeg:
         self.ic = InformationContent(path_freqs, 1)
         self.wvs = WordVectorSpace(path_wordvecs)
 
-        with copen(path_stop, "rt") as fr:
+        with open_text_file(path_stop, "rt") as fr:
             stopwords = set(load_lines(fr))
 
         self.graphbuilder = GraphBuilder(stopwords)
